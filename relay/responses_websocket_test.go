@@ -549,6 +549,94 @@ func TestReadFirstResponsesWSEventReportsUpstreamClose(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestResponsesWSWarmupRequestOnlyForSelfContainedGenerateFalse(t *testing.T) {
+	t.Parallel()
+
+	warmup := responsesWSCreateRequest{Request: dto.OpenAIResponsesRequest{Model: "m"}, Generate: common.RawMessage(`false`)}
+	assert.NotNil(t, responsesWSWarmupRequest(warmup))
+
+	generating := responsesWSCreateRequest{Request: dto.OpenAIResponsesRequest{Model: "m"}}
+	assert.Nil(t, responsesWSWarmupRequest(generating))
+
+	chained := responsesWSCreateRequest{Request: dto.OpenAIResponsesRequest{Model: "m", PreviousResponseID: "resp_1"}, Generate: common.RawMessage(`false`)}
+	assert.Nil(t, responsesWSWarmupRequest(chained), "a chained warm-up depends on upstream state and cannot be replayed")
+}
+
+func TestResumeFromWarmupReplaysWarmupInput(t *testing.T) {
+	t.Parallel()
+
+	session := &responsesWSSession{warmup: &responsesWSWarmup{
+		responseID: "resp_prewarm_1",
+		request: dto.OpenAIResponsesRequest{
+			Model:        "gpt-6.1-sol",
+			Instructions: common.RawMessage(`"base"`),
+			Input:        common.RawMessage(`[{"type":"message","id":"warm"}]`),
+		},
+	}}
+
+	resumed := session.resumeFromWarmup(responsesWSCreateRequest{Request: dto.OpenAIResponsesRequest{
+		PreviousResponseID: "resp_prewarm_1",
+		Input:              common.RawMessage(`[{"type":"message","id":"turn"}]`),
+	}})
+
+	assert.Empty(t, resumed.Request.PreviousResponseID)
+	assert.JSONEq(t, `[{"type":"message","id":"warm"},{"type":"message","id":"turn"}]`, string(resumed.Request.Input))
+	assert.Equal(t, "gpt-6.1-sol", resumed.Request.Model)
+	assert.JSONEq(t, `"base"`, string(resumed.Request.Instructions))
+
+	other := responsesWSCreateRequest{Request: dto.OpenAIResponsesRequest{PreviousResponseID: "resp_real", Input: common.RawMessage(`[]`)}}
+	assert.Equal(t, other, session.resumeFromWarmup(other), "only a follow-up of the released warm-up is rewritten")
+}
+
+func TestMergeResponsesWSWarmupRejectsNonArrayInput(t *testing.T) {
+	t.Parallel()
+
+	followup := dto.OpenAIResponsesRequest{PreviousResponseID: "resp_prewarm_1", Input: common.RawMessage(`"hello"`)}
+	merged, ok := mergeResponsesWSWarmup(dto.OpenAIResponsesRequest{Input: common.RawMessage(`[]`)}, followup)
+
+	assert.False(t, ok)
+	assert.Equal(t, followup, merged)
+}
+
+func TestStartTargetReaderReleasesUpstreamAfterWarmup(t *testing.T) {
+	clientSide, clientServer, cleanupClient := newTestWebSocketPair(t)
+	defer cleanupClient()
+	targetSide, targetServer, cleanupTarget := newTestWebSocketPair(t)
+	defer cleanupTarget()
+
+	warmupRequest := dto.OpenAIResponsesRequest{Model: "gpt-6.1-sol", Input: common.RawMessage(`[{"type":"message","id":"warm"}]`)}
+	session := &responsesWSSession{
+		c:      &gin.Context{},
+		client: clientServer,
+		target: targetSide,
+	}
+	session.current = &responsesWSCallState{info: &relaycommon.RelayInfo{}, usage: &dto.Usage{}, warmupRequest: &warmupRequest}
+	session.startTargetReader()
+
+	require.NoError(t, targetServer.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_prewarm_1"}}`)))
+	require.NoError(t, targetServer.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_prewarm_1"}}`)))
+
+	_ = clientSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for _, want := range []string{"response.created", "response.completed"} {
+		_, message, err := clientSide.ReadMessage()
+		require.NoError(t, err)
+		assert.Contains(t, string(message), want)
+	}
+
+	assert.False(t, session.hasTarget(), "the warm-up upstream must be released once the client can send the follow-up")
+	session.stateMu.Lock()
+	warmup := session.warmup
+	session.stateMu.Unlock()
+	require.NotNil(t, warmup)
+	assert.Equal(t, "resp_prewarm_1", warmup.responseID)
+
+	// The client connection must stay open for the follow-up.
+	require.NoError(t, session.writeClient(websocket.TextMessage, []byte(`{"type":"ping"}`)))
+	_, message, err := clientSide.ReadMessage()
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"ping"}`, string(message))
+}
+
 func newTestResponsesWSTarget(t *testing.T) (*websocket.Conn, func()) {
 	t.Helper()
 	target, _, cleanup := newTestWebSocketPair(t)

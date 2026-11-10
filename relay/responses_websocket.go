@@ -104,6 +104,8 @@ type responsesWSErrorEvent struct {
 type responsesWSCallState struct {
 	info       *relaycommon.RelayInfo
 	commitRate middleware.ModelRequestRateLimitCommit
+	// warmupRequest is set for a self-contained generate:false call.
+	warmupRequest *dto.OpenAIResponsesRequest
 
 	// mu guards usage and outputText. The upstream reader goroutine appends to
 	// them while the client goroutine may win the race to finish the call on a
@@ -131,6 +133,16 @@ type responsesWSSession struct {
 	targetWriteMu sync.Mutex
 	stateMu       sync.Mutex
 	current       *responsesWSCallState
+	// warmup is the last completed warm-up, guarded by stateMu. A warm-up only
+	// acknowledges context (proxies such as CLIProxyAPI answer it without
+	// checking credentials), so the upstream socket is released after it and the
+	// chained follow-up is replayed in full through channel selection instead.
+	warmup *responsesWSWarmup
+}
+
+type responsesWSWarmup struct {
+	responseID string
+	request    dto.OpenAIResponsesRequest
 }
 
 func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn) *types.NewAPIError {
@@ -312,7 +324,7 @@ func (s *responsesWSSession) handleResponseCreate(create responsesWSCreateReques
 	}
 
 	if !s.hasTarget() {
-		return s.connectAndSendFirst(create, commitRate)
+		return s.connectAndSendFirst(s.resumeFromWarmup(create), commitRate)
 	}
 
 	state, payload, apiErr := s.prepareCall(create, commitRate)
@@ -466,13 +478,16 @@ func (s *responsesWSSession) connectAndSendFirst(create responsesWSCreateRequest
 		s.lockedChannel = channel
 		s.registerChannelClose(channel.Id)
 		service.RecordChannelAffinity(s.c, channel.Id)
-		if err := s.forwardUpstreamMessage(messageType, first); err != nil {
+		detached, err := s.forwardUpstreamMessage(messageType, first)
+		if err != nil {
 			logger.LogError(s.c, "responses websocket client write failed: "+err.Error())
 			s.settleCurrent()
 			s.closeTarget()
 			return nil
 		}
-		s.startTargetReader()
+		if !detached {
+			s.startTargetReader()
+		}
 		return nil
 	}
 
@@ -602,10 +617,66 @@ func (s *responsesWSSession) prepareCall(create responsesWSCreateRequest, commit
 	}
 
 	return &responsesWSCallState{
-		info:       relayInfo,
-		usage:      &dto.Usage{},
-		commitRate: commitRate,
+		info:          relayInfo,
+		usage:         &dto.Usage{},
+		commitRate:    commitRate,
+		warmupRequest: responsesWSWarmupRequest(create),
 	}, payload, nil
+}
+
+// responsesWSWarmupRequest returns the request of a self-contained
+// generate:false call, the only kind whose context a follow-up can replay.
+func responsesWSWarmupRequest(create responsesWSCreateRequest) *dto.OpenAIResponsesRequest {
+	if strings.TrimSpace(string(create.Generate)) != "false" || create.Request.PreviousResponseID != "" {
+		return nil
+	}
+	req := create.Request
+	return &req
+}
+
+// resumeFromWarmup turns a follow-up chained to a released warm-up into a
+// self-contained request: warm-up input then follow-up input, exactly what the
+// previous_response_id reference denotes.
+func (s *responsesWSSession) resumeFromWarmup(create responsesWSCreateRequest) responsesWSCreateRequest {
+	s.stateMu.Lock()
+	warmup := s.warmup
+	s.stateMu.Unlock()
+	if warmup == nil || create.Request.PreviousResponseID == "" || create.Request.PreviousResponseID != warmup.responseID {
+		return create
+	}
+	merged, ok := mergeResponsesWSWarmup(warmup.request, create.Request)
+	if !ok {
+		return create
+	}
+	create.Request = merged
+	return create
+}
+
+func mergeResponsesWSWarmup(warmup, followup dto.OpenAIResponsesRequest) (dto.OpenAIResponsesRequest, bool) {
+	var warmupInput, followupInput []common.RawMessage
+	if len(warmup.Input) > 0 {
+		if err := common.Unmarshal(warmup.Input, &warmupInput); err != nil {
+			return followup, false
+		}
+	}
+	if len(followup.Input) > 0 {
+		if err := common.Unmarshal(followup.Input, &followupInput); err != nil {
+			return followup, false
+		}
+	}
+	input, err := common.Marshal(append(warmupInput, followupInput...))
+	if err != nil {
+		return followup, false
+	}
+	followup.Input = input
+	followup.PreviousResponseID = ""
+	if followup.Model == "" {
+		followup.Model = warmup.Model
+	}
+	if len(followup.Instructions) == 0 {
+		followup.Instructions = warmup.Instructions
+	}
+	return followup, true
 }
 
 func buildResponsesWSCreatePayload(c *gin.Context, relayInfo *relaycommon.RelayInfo, req dto.OpenAIResponsesRequest, generate common.RawMessage) ([]byte, *types.NewAPIError) {
@@ -762,17 +833,23 @@ func (s *responsesWSSession) startTargetReader() {
 				_ = s.client.Close()
 				return
 			}
-			if err := s.forwardUpstreamMessage(messageType, message); err != nil {
+			detached, err := s.forwardUpstreamMessage(messageType, message)
+			if err != nil {
 				logger.LogError(s.c, "responses websocket client write failed: "+err.Error())
 				s.settleCurrent()
 				s.closeTarget()
+				return
+			}
+			if detached {
 				return
 			}
 		}
 	}()
 }
 
-func (s *responsesWSSession) forwardUpstreamMessage(messageType int, message []byte) error {
+// forwardUpstreamMessage relays one upstream frame and reports whether it
+// completed a warm-up, which releases the upstream socket.
+func (s *responsesWSSession) forwardUpstreamMessage(messageType int, message []byte) (bool, error) {
 	// Upstream traffic also counts as activity: a long generation can
 	// stream for minutes while the client only listens, and that must
 	// not trip the client idle timeout.
@@ -787,11 +864,16 @@ func (s *responsesWSSession) forwardUpstreamMessage(messageType int, message []b
 	// Drop transport-only keepalives (e.g. from CLI API proxies). Strict
 	// clients reject unknown event.type variants and abort the turn.
 	if isResponsesWSTransportKeepalive(message) {
-		return nil
+		return false, nil
 	}
 
-	s.observeUpstreamMessage(message)
-	return s.writeClient(messageType, message)
+	// Release before forwarding: once the client sees the warm-up complete it
+	// may send the follow-up, which must find no upstream to write to.
+	detached := s.observeUpstreamMessage(message)
+	if detached {
+		s.closeTarget()
+	}
+	return detached, s.writeClient(messageType, message)
 }
 
 // isResponsesWSTransportKeepalive peeks at event.type without full parsing so
@@ -806,16 +888,18 @@ func isResponsesWSTransportKeepalive(message []byte) bool {
 	return dto.IsResponsesTransportEventType(envelope.Type)
 }
 
-func (s *responsesWSSession) observeUpstreamMessage(message []byte) {
+// observeUpstreamMessage tracks billing and reports whether the message
+// completed a warm-up.
+func (s *responsesWSSession) observeUpstreamMessage(message []byte) bool {
 	state := s.getCurrent()
 	if state == nil {
-		return
+		return false
 	}
 	state.info.SetFirstResponseTime()
 
 	var streamResponse dto.ResponsesStreamResponse
 	if err := common.Unmarshal(message, &streamResponse); err != nil {
-		return
+		return false
 	}
 
 	switch streamResponse.Type {
@@ -826,6 +910,13 @@ func (s *responsesWSSession) observeUpstreamMessage(message []byte) {
 		// and already billed us for.
 		s.applyTerminalResponseUsage(state, streamResponse.Response)
 		s.finishCall(state, responsesWSCallSettled)
+		if streamResponse.Type == "response.completed" && state.warmupRequest != nil &&
+			streamResponse.Response != nil && streamResponse.Response.ID != "" {
+			s.stateMu.Lock()
+			s.warmup = &responsesWSWarmup{responseID: streamResponse.Response.ID, request: *state.warmupRequest}
+			s.stateMu.Unlock()
+			return true
+		}
 	case "response.output_text.delta":
 		state.mu.Lock()
 		state.outputText.WriteString(streamResponse.Delta)
@@ -841,6 +932,7 @@ func (s *responsesWSSession) observeUpstreamMessage(message []byte) {
 	case "error":
 		s.finishCall(state, responsesWSCallSettled)
 	}
+	return false
 }
 
 func (s *responsesWSSession) applyTerminalResponseUsage(state *responsesWSCallState, response *dto.OpenAIResponsesResponse) {
