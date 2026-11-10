@@ -438,10 +438,40 @@ func (s *responsesWSSession) connectAndSendFirst(create responsesWSCreateRequest
 			continue
 		}
 
+		messageType, first, err := readFirstResponsesWSEvent(target)
+		if err != nil {
+			s.abortFirstCall(state)
+			var shouldRetry bool
+			lastErr, shouldRetry = s.processChannelError(channel, types.NewError(err, types.ErrorCodeBadResponse), retryParam)
+			if !shouldRetry {
+				break
+			}
+			continue
+		}
+		if upstreamErr := responsesWSUpstreamError(first); upstreamErr != nil {
+			s.abortFirstCall(state)
+			var shouldRetry bool
+			lastErr, shouldRetry = s.processChannelError(channel, upstreamErr, retryParam)
+			if shouldRetry {
+				continue
+			}
+			// Forward upstream's own event so its Retry-After and reset fields
+			// reach the client unchanged.
+			commitRate(false)
+			_ = s.writeClient(messageType, first)
+			return nil
+		}
+
 		s.lockedModel = req.Model
 		s.lockedChannel = channel
 		s.registerChannelClose(channel.Id)
 		service.RecordChannelAffinity(s.c, channel.Id)
+		if err := s.forwardUpstreamMessage(messageType, first); err != nil {
+			logger.LogError(s.c, "responses websocket client write failed: "+err.Error())
+			s.settleCurrent()
+			s.closeTarget()
+			return nil
+		}
 		s.startTargetReader()
 		return nil
 	}
@@ -451,6 +481,51 @@ func (s *responsesWSSession) connectAndSendFirst(create responsesWSCreateRequest
 	}
 	commitRate(false)
 	return lastErr
+}
+
+// abortFirstCall drops a first call that upstream rejected before producing
+// anything, so the next channel can be tried with a fresh reservation.
+func (s *responsesWSSession) abortFirstCall(state *responsesWSCallState) {
+	s.clearCurrent(state)
+	state.refund(s.c)
+	s.closeTarget()
+}
+
+// readFirstResponsesWSEvent waits for upstream's first semantic event. Proxies
+// such as CLIProxyAPI accept the socket and only then reject the request with
+// an error event, which must still be able to fail over to another channel.
+func readFirstResponsesWSEvent(target *websocket.Conn) (int, []byte, error) {
+	if timeout := time.Duration(appconstant.StreamingTimeout) * time.Second; timeout > 0 {
+		if err := target.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			return 0, nil, err
+		}
+	}
+	for {
+		messageType, message, err := target.ReadMessage()
+		if err != nil {
+			return 0, nil, err
+		}
+		if !isResponsesWSTransportKeepalive(message) {
+			return messageType, message, target.SetReadDeadline(time.Time{})
+		}
+	}
+}
+
+// responsesWSUpstreamError maps an upstream error event to a relay error.
+// Events without a status cannot be classified and are left to the client.
+func responsesWSUpstreamError(message []byte) *types.NewAPIError {
+	var event responsesWSErrorEvent
+	if err := common.Unmarshal(message, &event); err != nil || event.Type != "error" || event.Status == 0 {
+		return nil
+	}
+	var openaiErr types.OpenAIError
+	if event.Error != nil {
+		openaiErr = *event.Error
+	}
+	if openaiErr.Message == "" {
+		openaiErr.Message = fmt.Sprintf("upstream responses websocket error (status %d)", event.Status)
+	}
+	return types.WithOpenAIError(openaiErr, event.Status)
 }
 
 func (s *responsesWSSession) processChannelError(channel *appmodel.Channel, apiErr *types.NewAPIError, retryParam *service.RetryParam) (*types.NewAPIError, bool) {
@@ -687,25 +762,7 @@ func (s *responsesWSSession) startTargetReader() {
 				_ = s.client.Close()
 				return
 			}
-			// Upstream traffic also counts as activity: a long generation can
-			// stream for minutes while the client only listens, and that must
-			// not trip the client idle timeout.
-			//
-			// Calling this from the reader goroutine while the client goroutine
-			// blocks in ReadMessage is safe despite gorilla listing
-			// SetReadDeadline as a read method: it is a bare passthrough to
-			// net.Conn.SetReadDeadline (conn.go:1105), which is documented to be
-			// callable concurrently with a blocked Read.
-			_ = relaycommon.RefreshClientWebSocketReadDeadline(s.client)
-
-			// Drop transport-only keepalives (e.g. from CLI API proxies). Strict
-			// clients reject unknown event.type variants and abort the turn.
-			if isResponsesWSTransportKeepalive(message) {
-				continue
-			}
-
-			s.observeUpstreamMessage(message)
-			if err := s.writeClient(messageType, message); err != nil {
+			if err := s.forwardUpstreamMessage(messageType, message); err != nil {
 				logger.LogError(s.c, "responses websocket client write failed: "+err.Error())
 				s.settleCurrent()
 				s.closeTarget()
@@ -713,6 +770,28 @@ func (s *responsesWSSession) startTargetReader() {
 			}
 		}
 	}()
+}
+
+func (s *responsesWSSession) forwardUpstreamMessage(messageType int, message []byte) error {
+	// Upstream traffic also counts as activity: a long generation can
+	// stream for minutes while the client only listens, and that must
+	// not trip the client idle timeout.
+	//
+	// Calling this from the reader goroutine while the client goroutine
+	// blocks in ReadMessage is safe despite gorilla listing
+	// SetReadDeadline as a read method: it is a bare passthrough to
+	// net.Conn.SetReadDeadline (conn.go:1105), which is documented to be
+	// callable concurrently with a blocked Read.
+	_ = relaycommon.RefreshClientWebSocketReadDeadline(s.client)
+
+	// Drop transport-only keepalives (e.g. from CLI API proxies). Strict
+	// clients reject unknown event.type variants and abort the turn.
+	if isResponsesWSTransportKeepalive(message) {
+		return nil
+	}
+
+	s.observeUpstreamMessage(message)
+	return s.writeClient(messageType, message)
 }
 
 // isResponsesWSTransportKeepalive peeks at event.type without full parsing so

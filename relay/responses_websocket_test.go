@@ -498,6 +498,57 @@ func TestStartTargetReaderDropsKeepalive(t *testing.T) {
 	_ = clientServer.Close()
 }
 
+func TestResponsesWSUpstreamErrorMapsStatusedErrorEvent(t *testing.T) {
+	t.Parallel()
+
+	message := []byte(`{"type":"error","status":429,"headers":{"Retry-After":"2489"},"error":{"code":"model_cooldown","message":"All credentials for model gpt-6.1-sol are cooling down"}}`)
+
+	apiErr := responsesWSUpstreamError(message)
+
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+	assert.Equal(t, types.ErrorCode("model_cooldown"), apiErr.GetErrorCode())
+	assert.Contains(t, apiErr.Error(), "cooling down")
+	assert.False(t, types.IsSkipRetryError(apiErr), "an upstream rejection must stay eligible for channel failover")
+}
+
+func TestResponsesWSUpstreamErrorIgnoresUnclassifiableEvents(t *testing.T) {
+	t.Parallel()
+
+	for _, message := range []string{
+		`{"type":"error","error":{"message":"no status"}}`,
+		`{"type":"response.created"}`,
+		`not-json`,
+	} {
+		assert.Nil(t, responsesWSUpstreamError([]byte(message)), message)
+	}
+}
+
+func TestReadFirstResponsesWSEventSkipsKeepalive(t *testing.T) {
+	targetSide, targetServer, cleanup := newTestWebSocketPair(t)
+	defer cleanup()
+
+	require.NoError(t, targetServer.WriteMessage(websocket.TextMessage, []byte(`{"type":"keepalive"}`)))
+	require.NoError(t, targetServer.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","status":429}`)))
+
+	messageType, message, err := readFirstResponsesWSEvent(targetSide)
+
+	require.NoError(t, err)
+	assert.Equal(t, websocket.TextMessage, messageType)
+	assert.JSONEq(t, `{"type":"error","status":429}`, string(message))
+}
+
+func TestReadFirstResponsesWSEventReportsUpstreamClose(t *testing.T) {
+	targetSide, targetServer, cleanup := newTestWebSocketPair(t)
+	defer cleanup()
+
+	require.NoError(t, targetServer.Close())
+
+	_, _, err := readFirstResponsesWSEvent(targetSide)
+
+	require.Error(t, err)
+}
+
 func newTestResponsesWSTarget(t *testing.T) (*websocket.Conn, func()) {
 	t.Helper()
 	target, _, cleanup := newTestWebSocketPair(t)
