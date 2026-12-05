@@ -64,6 +64,13 @@ func responsesWSMaxMessageBytes() int64 {
 // connection for up to WEBSOCKET_IDLE_TIMEOUT_MINUTES.
 var responsesWSMaxPerUser = common.GetEnvOrDefault("RESPONSES_WEBSOCKET_MAX_PER_USER", 8)
 
+// responsesWSClientPingInterval spaces Ping frames sent to the client; 0
+// disables them. Edge proxies such as Cloudflare drop a WebSocket that carries
+// no bytes for a while, and upstream can stay silent for minutes, for example
+// while compacting a long context. Pongs are control frames, so they never
+// extend the client idle timeout.
+var responsesWSClientPingInterval = time.Duration(common.GetEnvOrDefault("RESPONSES_WEBSOCKET_CLIENT_PING_SECONDS", 30)) * time.Second
+
 var (
 	responsesWSCountMu sync.Mutex
 	responsesWSCounts  = map[int]int{}
@@ -166,6 +173,8 @@ func responsesWebSocketHelper(c *gin.Context, client *websocket.Conn, refreshRea
 	}
 	defer session.closeTarget()
 	defer session.settleCurrent()
+	stopClientPing := session.startClientPing(responsesWSClientPingInterval)
+	defer stopClientPing()
 	client.SetReadLimit(responsesWSMaxMessageBytes())
 	if err := refreshReadDeadline(client); err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -1085,6 +1094,35 @@ func (s *responsesWSSession) writeClient(messageType int, message []byte) error 
 		return err
 	}
 	return s.client.WriteMessage(messageType, message)
+}
+
+// startClientPing pings the client every interval until the returned stop
+// function runs or a ping fails. gorilla allows WriteControl concurrently with
+// WriteMessage, so it does not take clientWriteMu and never waits behind a
+// large data write.
+func (s *responsesWSSession) startClientPing(interval time.Duration) func() {
+	if interval <= 0 {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := s.client.WriteControl(websocket.PingMessage, nil, time.Now().Add(responsesWSWriteTimeout)); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() { close(done) })
+	}
 }
 
 func (s *responsesWSSession) hasTarget() bool {
