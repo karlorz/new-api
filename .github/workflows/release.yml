@@ -57,6 +57,8 @@ jobs:
         uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          # The Kimi 0.13 candidate must not supersede the global Latest release.
+          make_latest: ${{ github.ref_name == 'v0.13.2-10' && 'false' || '' }}
           files: |
             new-api-*
             checksums-linux.txt
@@ -102,6 +104,8 @@ jobs:
         uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          # The Kimi 0.13 candidate must not supersede the global Latest release.
+          make_latest: ${{ github.ref_name == 'v0.13.2-10' && 'false' || '' }}
           files: |
             new-api-macos-*
             checksums-macos.txt
@@ -149,6 +153,8 @@ jobs:
         uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          # The Kimi 0.13 candidate must not supersede the global Latest release.
+          make_latest: ${{ github.ref_name == 'v0.13.2-10' && 'false' || '' }}
           files: |
             new-api-*.exe
             checksums-windows.txt
