@@ -24,6 +24,9 @@ const (
 )
 
 type ChannelOtherSettings struct {
+	// Admin-owned explicit trust binding for the CPA Kimi semantic guard.
+	// Empty by default; never populated from relay request headers or body.
+	CPAKimiSemanticGuardBaseURL           string        `json:"cpa_kimi_semantic_guard_base_url,omitempty"`
 	AzureResponsesVersion                 string        `json:"azure_responses_version,omitempty"`
 	VertexKeyType                         VertexKeyType `json:"vertex_key_type,omitempty"` // "json" or "api_key"
 	OpenRouterEnterprise                  *bool         `json:"openrouter_enterprise,omitempty"`

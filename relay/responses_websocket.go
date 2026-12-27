@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -429,7 +430,7 @@ func (s *responsesWSSession) connectAndSendFirst(create responsesWSCreateRequest
 			continue
 		}
 		adaptor.Init(state.info)
-		target, apiErr := dialResponsesWebSocketUpstream(s.c, adaptor, state.info)
+		target, trustedCPAGuard, apiErr := dialResponsesWebSocketUpstream(s.c, adaptor, state.info)
 		if apiErr != nil {
 			state.refund(s.c)
 			var shouldRetry bool
@@ -471,6 +472,13 @@ func (s *responsesWSSession) connectAndSendFirst(create responsesWSCreateRequest
 		}
 		if upstreamErr := responsesWSUpstreamError(first); upstreamErr != nil {
 			s.abortFirstCall(state)
+			if terminal := service.CPAKimiGuardTerminalError(upstreamErr, trustedCPAGuard); terminal != nil {
+				// Raw status and fixed redacted error must survive; do not map
+				// this request-scoped failure to another status/retry/channel.
+				service.ProcessChannelError(s.c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(s.c, appconstant.ContextKeyChannelKey), channel.GetAutoBan()), terminal)
+				commitRate(false)
+				return terminal // caller correlates error to original event_id
+			}
 			var shouldRetry bool
 			lastErr, shouldRetry = s.processChannelError(channel, upstreamErr, retryParam)
 			if shouldRetry {
@@ -767,20 +775,22 @@ func stripResponsesWSTransportFields(data map[string]common.RawMessage) {
 	delete(data, "background")
 }
 
-func dialResponsesWebSocketUpstream(c *gin.Context, adaptor relaychannel.Adaptor, info *relaycommon.RelayInfo) (*websocket.Conn, *types.NewAPIError) {
+func dialResponsesWebSocketUpstream(c *gin.Context, adaptor relaychannel.Adaptor, info *relaycommon.RelayInfo) (*websocket.Conn, bool, *types.NewAPIError) {
 	fullRequestURL, err := adaptor.GetRequestURL(info)
 	if err != nil {
-		return nil, types.NewError(fmt.Errorf("get request url failed: %w", err), types.ErrorCodeDoRequestFailed)
+		return nil, false, types.NewError(fmt.Errorf("get request url failed: %w", err), types.ErrorCodeDoRequestFailed)
 	}
 	fullRequestURL = toWebSocketURL(fullRequestURL)
+	targetURL, _ := url.Parse(fullRequestURL)
+	trustedCPAGuard := service.MatchesCPAKimiGuardRoute(info.ChannelType, info.ChannelBaseUrl, info.ChannelOtherSettings.CPAKimiSemanticGuardBaseURL, targetURL, true)
 
 	targetHeader := http.Header{}
 	if err := adaptor.SetupRequestHeader(c, &targetHeader, info); err != nil {
-		return nil, types.NewError(fmt.Errorf("setup request header failed: %w", err), types.ErrorCodeDoRequestFailed)
+		return nil, false, types.NewError(fmt.Errorf("setup request header failed: %w", err), types.ErrorCodeDoRequestFailed)
 	}
 	headerOverride, err := relaychannel.ResolveHeaderOverride(info, c)
 	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeChannelHeaderOverrideInvalid)
+		return nil, false, types.NewError(err, types.ErrorCodeChannelHeaderOverrideInvalid)
 	}
 	for key, value := range headerOverride {
 		targetHeader.Set(key, value)
@@ -793,10 +803,10 @@ func dialResponsesWebSocketUpstream(c *gin.Context, adaptor relaychannel.Adaptor
 		if resp != nil {
 			statusCode = resp.StatusCode
 		}
-		return nil, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", relaycommon.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
+		return nil, false, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", relaycommon.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
 	}
 	targetConn.SetReadLimit(responsesWSMaxMessageBytes())
-	return targetConn, nil
+	return targetConn, trustedCPAGuard, nil
 }
 
 // prepareResponsesWebSocketHeaders removes HTTP/SSE negotiation that may have

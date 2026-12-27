@@ -121,6 +121,15 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			// Only an actual HTTP response from the selected admin-pinned CPA
+			// Responses endpoint can terminate cross-channel retries. Classify the
+			// raw upstream status before any user-facing status-code mapping.
+			if info.RelayMode == relayconstant.RelayModeResponses && httpResp.Request != nil {
+				trusted := service.MatchesCPAKimiGuardRoute(info.ChannelType, info.ChannelBaseUrl, info.ChannelOtherSettings.CPAKimiSemanticGuardBaseURL, httpResp.Request.URL, false)
+				if terminal := service.CPAKimiGuardTerminalError(newAPIError, trusted); terminal != nil {
+					return terminal
+				}
+			}
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError
