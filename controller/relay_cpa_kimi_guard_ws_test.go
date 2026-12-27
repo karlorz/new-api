@@ -33,6 +33,7 @@ func TestRelayCPAKimiGuardWebSocketController(t *testing.T) {
 	const primary = `{"type":"error","status":429,"error":{"message":"synthetic rate","type":"rate_limit_error","code":"rate_limit"}}`
 	const guard = `{"type":"error","status":422,"error":{"message":"SYNTHETIC_UNTRUSTED_WS_TEXT","type":"invalid_request_error","code":"kimi_agent_context_not_supported","param":"input"}}`
 	const ordinary = `{"type":"error","status":422,"error":{"message":"ordinary","type":"invalid_request_error","code":"ordinary","param":"input"}}`
+	const sanitizedProvider = `{"type":"error","status":422,"error":{"message":"Upstream returned a reserved local error code.","type":"upstream_error","code":"upstream_error","param":null}}`
 	const safe = `{"type":"response.completed","response":{"id":"resp_fixture","object":"response","status":"completed","model":"dot-cpa-kimi-ws-fixture","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldRetry, oldMem, oldRedis, oldLog, oldErrLog, oldAuto := common.RetryTimes, common.MemoryCacheEnabled, common.RedisEnabled, common.LogConsumeEnabled, constant.ErrorLogEnabled, common.AutomaticDisableChannelEnabled
@@ -83,6 +84,7 @@ func TestRelayCPAKimiGuardWebSocketController(t *testing.T) {
 		{"safe", safe, true, 0, []int{0, 1}, 1},
 		{"unpinned_spoof", guard, false, 0, []int{0, 1, 2}, 1},
 		{"ordinary_422", ordinary, true, 0, []int{0, 1, 2}, 1},
+		{"sanitized_provider_spoof_on_pinned_cpa", sanitizedProvider, true, 0, []int{0, 1, 2}, 1},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

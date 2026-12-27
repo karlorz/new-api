@@ -34,6 +34,7 @@ func TestRelayCPAKimiGuardActualChannelController(t *testing.T) {
 	const fixtureModel = "dot-cpa-kimi-guard-fixture"
 	const guard = `{"error":{"message":"SYNTHETIC_UNTRUSTED_TEXT","type":"invalid_request_error","code":"kimi_agent_context_not_supported","param":"input"}}`
 	const ordinary = `{"error":{"message":"ordinary synthetic 422","type":"invalid_request_error","code":"ordinary","param":"input"}}`
+	const sanitizedProvider = `{"error":{"message":"Upstream returned a reserved local error code.","type":"upstream_error","code":"upstream_error","param":null}}`
 	const rate = `{"error":{"message":"synthetic primary unavailable","type":"rate_limit_error","code":"rate_limit"}}`
 	const success = `{"id":"resp_fixture","object":"response","status":"completed","model":"dot-cpa-kimi-guard-fixture","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 
@@ -94,6 +95,7 @@ func TestRelayCPAKimiGuardActualChannelController(t *testing.T) {
 		{"spoof_wrong_selected_base", firstBase, false, 422, guard, false, 200, []string{"19031", "19032", "19033"}, 1},
 		{"spoof_redirected_final_origin", strictBase, false, 422, guard, true, 200, []string{"19031", "19032", "19033"}, 1},
 		{"ordinary_422", strictBase, false, 422, ordinary, false, 200, []string{"19031", "19032", "19033"}, 1},
+		{"sanitized_provider_spoof_on_pinned_cpa", strictBase, false, 422, sanitizedProvider, false, 200, []string{"19031", "19032", "19033"}, 1},
 		{"wrong_raw_status_mapping", strictBase, false, 400, guard, false, 200, []string{"19031", "19032", "19033"}, 1},
 	}
 	for i, tc := range cases {
